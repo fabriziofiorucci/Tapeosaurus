@@ -131,6 +131,8 @@ Each module must be pre-adjusted before connecting the Datasette.
 
 ## Firmware
 
+> ⚠ **Updating from an earlier version? Flash the firmware again.** The serial link now runs at 500 000 baud instead of 250 000. At the old speed, fast turbo loaders such as Turbo Tape on the C16 lost pulses and could not be loaded. The CLI still talks to an old firmware, and warns you when it finds one.
+
 ### Requirements
 
 - Arduino IDE 1.8+ or 2.x
@@ -174,6 +176,9 @@ python3 cli/tapeosaurus.py -p /dev/ttyUSB0 -model c16 output.tap
 # C16/Plus4 Novaload turbo
 python3 cli/tapeosaurus.py -p /dev/ttyUSB0 -model c16 --novaload output.tap
 
+# C16/Plus4 Novaload turbo → TAP + extract PRG files
+python3 cli/tapeosaurus.py -p /dev/ttyUSB0 -model c16 --novaload --prg output.tap
+
 # C16/Plus4 NTSC machine
 python3 cli/tapeosaurus.py -p /dev/ttyUSB0 -model c16 --ntsc output.tap
 
@@ -202,13 +207,81 @@ python3 cli/tapeosaurus.py -p /dev/ttyUSB0 -model msx --baud 2400 output.cas
 python3 cli/tapeosaurus.py -p /dev/ttyUSB0 -model msx --prg output.cas
 ```
 
-Passing `--novaload` is required for C16/Plus4 Novaload turbo tapes. The CLI automatically sends the correct edge mode command to the ESP before waiting for PLAY, then selects the appropriate decode path after capture. No switches, no recompile.
+Passing `--novaload` is required for C16/Plus4 Novaload turbo tapes (not with `--side`, which always captures both edges on the C16). The CLI automatically sends the correct edge mode command to the ESP before waiting for PLAY, then selects the appropriate decode path after capture. No switches, no recompile.
+
+With `--novaload --prg` the PRG files are written next to the TAP, each under the name it has on tape: the standard-speed boot program and every Novaload file after it. A game stored in several Novaload files gives several PRGs. To extract them from a Novaload TAP dumped earlier, without the hardware:
+
+```
+python3 cli/tapeosaurus.py -i output.tap --prg
+```
+
+**Polarity.** Tapes captured on both edges (`--novaload`, or `--side` on the C16) only load if the TAP starts on the right half of a wave, and which half a capture starts on is a matter of chance. The CLI checks this after every capture and corrects the TAP when needed. To repair a TAP dumped earlier that does not load, give an output file (`--prg` is optional):
+
+```
+python3 cli/tapeosaurus.py -i not_loading.tap --prg fixed.tap
+```
+
+### Dumping a full cassette side
+
+`--side` records a whole side in one go and then splits it into the programs found on it. The last argument is the directory to create:
+
+```
+# C64 side
+python3 cli/tapeosaurus.py -p /dev/ttyUSB0 -model c64 --side "Compilation 12 - Side A"
+
+# C16/Plus4 side: standard and Novaload programs can be mixed
+python3 cli/tapeosaurus.py -p /dev/ttyUSB0 -model c16 --side "Compilation 12 - Side A"
+
+# Split a side that has already been dumped (no hardware needed)
+python3 cli/tapeosaurus.py -i side_a.tap --side "Compilation 12 - Side A"
+```
+
+Rewind the tape, press PLAY and let it run to the end, then press STOP (or Ctrl+C). Recording also ends after 120 seconds without any pulse; change that with `--silence SECONDS`.
+
+```
+Compilation 12 - Side A/
+├── Compilation 12 - Side A.tap    the whole side
+├── index.txt                      what was found, where, and any read error
+├── tap/
+│   ├── 01_FIRST_GAME.tap          one image per program
+│   └── 02_SECOND_GAME.tap
+└── prg/
+    ├── 01_FIRST_GAME.prg          one PRG per program
+    ├── 01_FIRST_GAME_parts/       its other files, if it has more than one
+    └── 02_SECOND_GAME.prg
+```
+
+The image of the whole side is saved before the splitting starts, so nothing is lost if a program is not recognised.
+
+**What counts as a program.** A new program starts at each file that `LOAD` + `RUN` can start: a BASIC program, or an autostart loader below `$0400`. Machine code files and turbo blocks that follow it are kept with it as its parts. The numbered PRG is the main program: when a small loader boots a turbo-loaded game, it is the game, and the loader goes to the `_parts` directory. If the tape holds stand-alone machine code programs that end up merged, use `--split file` to make every named file a program of its own.
+
+**Which files become a PRG.** The standard KERNAL loader (both copies of each block are used to repair read errors), Turbo Tape 64 and its clones, [Turbo Tape on the C16](#turbo-tape-on-the-c16), and Novaload. Other turbo loaders cannot be turned into a PRG: their `.tap` is complete and works in an emulator, while the `.prg` holds only the standard-speed loader. `index.txt` says so when that happens. A file that could not be read completely is saved with `_DAMAGED` in its name: dump that tape again.
+
+A turbo file with no boot program of its own needs the matching turbo loader in memory to load from its `.tap`. Its `.prg` works by itself.
+
+**Spectrum and MSX.** `--side` also works with `-model spectrum` (whole side as `.tzx` and `.tap`, one `.tap` per program, plus a `.tzx` where a custom loader is used) and `-model msx` (whole side as `.cas` and `.wav`, one `.cas` per program). The files of each program go to `prg/` as `.bin`, `.bas` or `.asc`.
+
+### Turbo Tape on the C16
+
+Programs saved with a C16 version of Turbo Tape 64 need no special option besides capturing both edges:
+
+```
+# One program → TAP + PRG
+python3 cli/tapeosaurus.py -p /dev/ttyUSB0 -model c16 --novaload --prg output.tap
+
+# A side with several programs → one TAP and one PRG each
+python3 cli/tapeosaurus.py -p /dev/ttyUSB0 -model c16 --side "My tape - Side A"
+```
+
+Despite its name, `--novaload` only selects the capture of both edges. This loader needs it: it times its waves from the opposite edge to the KERNAL, which a full-wave TAP cannot represent. It also needs the 500 000 baud firmware.
+
+The format is described [below](#turbo-tape-on-the-c16--technical-details).
 
 ### What happens at startup
 
 1. CLI connects and waits 2 seconds for the ESP to boot
 2. Sends `CMD_SET_EDGE_FALLING` or `CMD_SET_EDGE_CHANGE` depending on model / flags
-3. Waits up to 3 seconds for the ESP's confirmation echo
+3. Waits up to 3 seconds for the ESP's confirmation echo; without one, tries again at the 250 000 baud of earlier firmware
 4. Prints the confirmed edge mode and waits for PLAY
 
 ```
@@ -230,16 +303,16 @@ Waiting for PLAY (LED lights up)...
 ```
 ZX Spectrum — 3.5 MHz — output: .tzx
 Capturing → output.tzx
-→  Setting edge mode: CHANGE (Novaload/turbo)
-✔  Edge mode confirmed by device: CHANGE (Novaload/turbo)
+→  Setting edge mode: CHANGE (both edges)
+✔  Edge mode confirmed by device: CHANGE (both edges)
 Waiting for PLAY (LED lights up)...
 ```
 
 ```
 MSX — 1200 baud — output: .cas
 Capturing → output.cas
-→  Setting edge mode: CHANGE (Novaload/turbo)
-✔  Edge mode confirmed by device: CHANGE (Novaload/turbo)
+→  Setting edge mode: CHANGE (both edges)
+✔  Edge mode confirmed by device: CHANGE (both edges)
 Waiting for PLAY (LED lights up)...
 ```
 
@@ -251,15 +324,14 @@ Waiting for PLAY (LED lights up)...
 $ python3 cli/tapeosaurus.py -p /dev/ttyUSB0 --novaload "./BMX Racers.tap"
 C16/Plus4 Novaload PAL — scale: 0.443362
 Capturing → ./BMX Racers.tap
-→  Setting edge mode: CHANGE (Novaload/turbo)
-✔  Edge mode confirmed by device: CHANGE (Novaload/turbo)
+→  Setting edge mode: CHANGE (both edges)
+✔  Edge mode confirmed by device: CHANGE (both edges)
 Waiting for PLAY (LED lights up)...
 ▶  RECORDING...
   … silence (2s)
 ✅ STOPPED — 313,211 pulses
-✅ TAP written: ./BMX Racers.tap (313,244 B)
-💡 Novaload turbo — use the raw TAP in YAPE/VICE or wav2prg
-  Found: "8" ($0801–$0803, 3 B)
+✅ TAP written: ./BMX Racers.tap (313,240 B)
+🔍 Decoding C16 tape blocks...
 ```
 
 #### Dumping a C64/128 tape
@@ -275,10 +347,7 @@ Waiting for PLAY (LED lights up)...
  … 460,000 pulses
 ✅ STOPPED — 461,633 pulses
 ✅ TAP written: ./Treasure Island.tap (461,860 B)
-🔍 Decoding C64 KERNAL blocks...
-  ⚠ No standard C64 KERNAL blocks found (sync not detected)
-  Verify the tape is a standard (non-turbo) load, or try tapclean
-💡 Full decode: wav2prg -P loaders --machine c64 --tap ./Treasure Island.tap
+🔍 Decoding C64 tape blocks...
 ```
 
 #### Dumping a ZX Spectrum tape
@@ -287,8 +356,8 @@ Waiting for PLAY (LED lights up)...
 $ python3 cli/tapeosaurus.py -p /dev/ttyUSB0 -model spectrum --prg "Manic Miner.tzx"
 ZX Spectrum — 3.5 MHz — output: .tzx
 Capturing → Manic Miner.tzx
-→  Setting edge mode: CHANGE (Novaload/turbo)
-✔  Edge mode confirmed by device: CHANGE (Novaload/turbo)
+→  Setting edge mode: CHANGE (both edges)
+✔  Edge mode confirmed by device: CHANGE (both edges)
 Waiting for PLAY (LED lights up)...
 ▶  RECORDING...
   … 420,000 pulses
@@ -304,8 +373,7 @@ Waiting for PLAY (LED lights up)...
 
 ✅ TZX written: Manic Miner.tzx (98,340 B)
   ✅ BIN: Manic_Min.bin (49152 B, load $8000)
-💡 Spectrum TZX compatible with: Fuse, SpecEmu, ZXSpin, TZXDuino
-💡 Full decode: tzxtools --info Manic Miner.tzx
+💡 Compatible with: Fuse, SpecEmu, ZXSpin, TZXDuino
 ```
 
 #### Dumping an MSX tape
@@ -314,20 +382,20 @@ Waiting for PLAY (LED lights up)...
 $ python3 cli/tapeosaurus.py -p /dev/ttyUSB0 -model msx --prg "Knightmare.cas"
 MSX — 1200 baud — output: .cas
 Capturing → Knightmare.cas
-→  Setting edge mode: CHANGE (Novaload/turbo)
-✔  Edge mode confirmed by device: CHANGE (Novaload/turbo)
+→  Setting edge mode: CHANGE (both edges)
+✔  Edge mode confirmed by device: CHANGE (both edges)
 Waiting for PLAY (LED lights up)...
 ▶  RECORDING...
   … 580,000 pulses
 ✅ STOPPED — 581,290 pulses
 🔍 Decoding MSX tape blocks...
 
-  Block 0: Binary    "KNIGHT"  (16406 bytes)  load=$E000 end=$FFFF entry=$E000
+  Block 0: Binary    "KNIGHT" [header]  (16 bytes)
+  Block 1: Binary    "KNIGHT" [data]  (16390 bytes)  load=$8000 end=$BFFF entry=$8000
 
 ✅ CAS written: Knightmare.cas (16,422 B)
-  ✅ BIN: KNIGHT.bin (16384 B @ $E000)
+  ✅ BIN: KNIGHT.bin (16384 B)
 💡 CAS compatible with: openMSX, fMSX, BlueMSX, CASDuino, TZXDuino
-💡 Full decode: cas2wav Knightmare.cas output.wav
 ```
 
 ### Machine clock reference
@@ -377,14 +445,15 @@ The firmware always outputs 2 MHz-equivalent ticks; the CLI scales them to the c
 ### Output formats
 
 **TZX (default, `-model spectrum`)** — Standard Speed Data blocks (0x10) for
-each decoded ROM block.  If no ROM blocks are decoded (e.g. custom/turbo
-loader), a Direct Recording block (0x15) is written at 2 MHz sample rate so
-the raw waveform is preserved.  Compatible with Fuse, SpecEmu, ZXSpin,
+each decoded ROM block.  Anything else that carries a signal (custom/turbo
+loaders) is written as Direct Recording blocks (0x15) at 44.1 kHz, so the raw
+waveform is preserved.  Compatible with Fuse, SpecEmu, ZXSpin,
 RealSpectrum, TZXDuino, and PZX2TZX tools.
 
 **TAP (`--tap`)** — Raw `.tap` block stream, compatible with Fuse `--tape`,
 ZX-Uno, and RetroVirtualMachine.  Only available when ROM blocks are
-successfully decoded; custom loaders should use TZX.
+successfully decoded; custom loaders should use TZX, and a tape without any ROM
+block is saved as TZX even if `--tap` was given.
 
 ---
 
@@ -417,24 +486,50 @@ Every logical block on tape begins with the 8-byte sync word, followed by 10 rep
 
 ### File header record layout
 
-The 6-byte filename (space-padded) follows immediately after the 10 type-marker bytes.  For binary (BSAVE) files, three 2-byte little-endian words follow the filename:
+The 6-byte filename (space-padded) follows immediately after the 10 type-marker bytes, which completes the 16-byte header block.
+
+For binary (BSAVE) files the **data block** starts with three little-endian words:
 
 | Offset | Size | Field         | Notes                  |
 | ------ | ---- | ------------- | ---------------------- |
-| 10     | 6    | filename      | space-padded ASCII     |
-| 16     | 2    | start address | load address           |
-| 18     | 2    | end address   | inclusive              |
-| 20     | 2    | entry address | execution entry point  |
+| 0      | 2    | start address | load address           |
+| 2      | 2    | end address   | inclusive              |
+| 4      | 2    | entry address | execution entry point  |
+
+ASCII files have several 256-byte data blocks; the last one contains the end-of-file mark `$1A`.
 
 ### Output format
 
-**CAS (`.cas`)** — Standard MSX cassette image.  Each block is stored as the 8-byte CAS sync word followed by the raw decoded data (type markers + filename + payload).  Compatible with openMSX (`-cassetteplayer`), fMSX, BlueMSX, CASDuino, TZXDuino/CASduino, and `cas2wav`.
+**CAS (`.cas`)** — Standard MSX cassette image.  Each block is stored as the 8-byte CAS sync word followed by the raw decoded data (type markers + filename + payload), padded with zeros so that every sync word sits on an 8-byte boundary.  Compatible with openMSX (`-cassetteplayer`), fMSX, BlueMSX, CASDuino, TZXDuino/CASduino, and `cas2wav`.
 
 Pass `--prg` to additionally extract individual files:
 - Binary (BSAVE) blocks → `.bin` (raw payload, load address shown in output)
-- BASIC tokenised blocks → `.bas` (raw tokenised BASIC, load with openMSX BASIC `BLOAD`)
+- BASIC tokenised blocks → `.bas` (raw tokenised BASIC)
 - ASCII / text blocks → `.asc`
 
+
+---
+
+## Turbo Tape on the C16 — Technical Details
+
+A single-file C16 version of Turbo Tape 64. It has the pilot, countdown, bit order, checksum and timing of the C64 original: its loader uses the same limit of 263 cycles ($0107) between a 0 and a 1. Turbo Tape 64's separate turbo header is gone, because the KERNAL header carries the name and the loader.
+
+1. A KERNAL header (type 3, $032A–$032D) with the name. The loader is in the rest of it, at $0348–$03F2.
+2. A 3-byte KERNAL file that points the vector at $032A to the loader, which starts it.
+3. The turbo data, one full wave per bit, most significant bit first. About 216 cycles is a 0 and 320 a 1:
+
+| Field         | Size  | Notes                                |
+| ------------- | ----- | ------------------------------------ |
+| Pilot         | ~510  | $02, repeated                        |
+| Countdown     | 9     | $09 $08 … $01                        |
+| Unused        | 1     | $00 (Turbo Tape 64 has the block type here) |
+| Start address | 2     | low byte first                       |
+| End address   | 2     | low byte first, not included         |
+| Program       | n     |                                      |
+| Checksum      | 1     | XOR of all program bytes             |
+| Trailer       | ~255  | $00                                  |
+
+It is not among the C16 loaders documented in the [Plus/4 Encyclopedia](https://plus4world.com/plus4encyclopedia/500281). The nearest one there is Turbó-15, which shares the $02 pilot and the countdown but has neither addresses nor a checksum. The C64 original is described [here](https://www.geocities.ws/SiliconValley/Platform/8224/c64tape/turbo.txt).
 
 ---
 
@@ -446,7 +541,7 @@ Pass `--prg` to additionally extract individual files:
 2. `ESP.getCycleCount()` is sampled inside the ISR — an 80 MHz hardware counter.
 3. The delta between consecutive calls is divided by 40 to produce a 2 MHz tick unit.
 4. Ticks are clamped to 24 bits and pushed into a 4096-entry ring buffer.
-5. `loop()` drains the buffer to serial at 250 000 baud.
+5. `loop()` drains the buffer to serial at 500 000 baud: 4 bytes per pulse, so up to 12 500 pulses per second. Turbo Tape on the C16 sends up to about 8 200.
 
 Wi-Fi is completely disabled at boot to eliminate scheduler jitter.
 
@@ -480,12 +575,13 @@ Device is Wemos D1 ESP, Host is the Linux host where `tapeosaurus.py` is run.
 
 | Symptom                                 | Likely cause                   | Fix                                                                                                  |
 | --------------------------------------- | ------------------------------ | ---------------------------------------------------------------------------------------------------- |
-| `⚠ No echo from device` at startup     | ESP not ready or baud mismatch | Check baud is 250 000 in both CLI and Arduino IDE; power-cycle the Wemos                             |
+| `No answer at 500,000 baud`             | Old firmware                   | Flash the current sketch. If there is no answer at 250,000 baud either, check the port and power-cycle the Wemos |
 | 0 pulses captured                       | READ wiring or wrong edge mode | Set `CAPTURE_WITHOUT_SENSE 1` to test READ independently; verify `--novaload` flag matches tape type |
 | Novaload tape loads garbled             | Edge mode mismatch             | Ensure `--novaload` is passed for turbo tapes                                                        |
 | Frame error: timeout before tape starts | Normal — motor spin-up gap     | CLI tolerates 30 s of silence before stopping                                                        |
 | Motor doesn't spin / spins wrong speed  | MP1584EN-U3 not calibrated     | Set to 6.10–6.15 V with a multimeter before connecting                                               |
-| Overflow LED lights up                  | Buffer draining too slowly     | Check baud is 250 000; close other apps using the port                                               |
+| Overflow LED lights up                  | Buffer draining too slowly     | Flash the current firmware (500 000 baud); close other apps using the port. The dump has lost pulses: repeat it |
+| A PRG is named `_DAMAGED`               | Lost pulses or a worn tape     | See above for overflows; otherwise clean the heads and dump again                                    |
 | Garbled timing                          | CPU not at 80 MHz              | Check board settings in Arduino IDE                                                                  |
 | Datasette not powering on               | MP1584EN-U2 not calibrated     | Verify 5 V output before connecting Datasette                                                        |
 | Spectrum: no blocks decoded             | Custom/turbo loader            | TZX Direct Recording block is still written — use tzxtools or PlayTZX to play it back               |
@@ -494,6 +590,17 @@ Device is Wemos D1 ESP, Host is the Linux host where `tapeosaurus.py` is run.
 | MSX: no blocks decoded                  | Wrong baud rate                | Try `--baud 2400`; most commercial game tapes are 1200 baud but some publishers used 2400            |
 | MSX: garbled data                       | Signal level too high/low (not applicable when Commodore datasette is used)      | Adjust tape deck volume; verify 10 kΩ/20 kΩ divider is fitted on the EAR line                       |
 | MSX: SENSE never fires                  | No SENSE wiring (not applicable when Commodore datasette is used)                | Compile with `CAPTURE_WITHOUT_SENSE 1`; MSX has no motor-control equivalent to Datasette SENSE       |
+
+---
+
+## Tests
+
+```
+pip install pytest
+pytest tests
+```
+
+The tests need no hardware: they synthesise tape signals and a serial device.
 
 ---
 
