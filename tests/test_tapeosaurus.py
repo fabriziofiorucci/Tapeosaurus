@@ -8,11 +8,12 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "cli"))
 
 import cbmtape
+import repair
 import side
 import tapeosaurus as t
 from tapegen import (halves, kernal_byte, kernal_file, msx_file, novaload_file,
                      payload, spectrum_file, turbotape_c16_file, turbotape_file,
-                     wobble)
+                     weak_spots, wobble)
 
 # ---------------------------------------------------------------- TAP images
 
@@ -108,6 +109,46 @@ def test_turbotape_c16_with_lost_pulses(tmp_path):
     assert (tmp_path / "prg" / "01_GAME_DAMAGED.prg").exists()
     index = (tmp_path / "index.txt").read_text("utf-8")
     assert "dump the tape again" in index and "unknown turbo" not in index
+
+
+def test_turbotape_c16_repair(tmp_path, monkeypatch, capsys):
+    games = [payload(1500, 53), payload(1600, 54)]
+    parts = [turbotape_c16_file(f"GAME {n}", 0x1001, d) for n, d in enumerate(games)]
+    size = len(parts[0])
+    tape = wobble(weak_spots(parts[0], range(size - 20000, size - 3000, 1500)) + parts[1],
+                  1.0, 0.03)
+    path = tmp_path / "side.tap"
+    path.write_bytes(cbmtape.build_tap([int(p) for p in tape], "c16", halfwave=True))
+    assert not any(f.ok for f in cbmtape.find_files(tape, "c16", True)[1:2])
+
+    monkeypatch.setattr(sys, "argv", ["t", "-i", str(path), "--side", str(tmp_path / "out")])
+    t.main()
+    assert "REPAIRED" in capsys.readouterr().out
+    for n, name in enumerate(("01_GAME_0", "02_GAME_1")):
+        assert (tmp_path / "out" / "prg" / f"{name}.prg").read_bytes() == b"\x01\x10" + games[n]
+        # The new image loads by itself and has the polarity the loader needs
+        image = cbmtape.parse_tap((tmp_path / "out" / "tap" / f"{name}.tap").read_bytes())
+        files = cbmtape.find_files(image.pulses, "c16", True)
+        assert [f.ok for f in files] == [True, True] and files[1].data == games[n]
+        assert cbmtape.align_halfwaves(image.pulses, files) is image.pulses
+
+
+def test_repair_with_a_second_dump():
+    data = payload(900, 55)
+    clean = turbotape_c16_file("GAME", 0x1001, data)
+    dumps = []
+    for seed, first in ((1, 12000), (2, 8000)):
+        tape = list(clean)
+        at = len(tape) - first
+        tape[at:at + 90] = [sum(tape[at:at + 90])]           # nothing left to go by
+        tape = wobble(tape, 1.0, 0.03, seed)
+        dumps.append((tape, cbmtape.find_files(tape, "c16", True)))
+    said = []
+    pulses, files, count = repair.repair_files(*dumps[0], say=said.append)
+    assert count == 0 and pulses is dumps[0][0] and "--also" in said[-1]
+    assert not files[-1].ok and files[-1].suffix == "_DAMAGED.prg"
+    _, files, count = repair.repair_files(*dumps[0], others=dumps[1:])
+    assert count == 1 and files[-1].ok and files[-1].data == data
 
 
 @pytest.mark.parametrize("model,short,long", [("c64", 288, 688), ("c16", 241, 633)])

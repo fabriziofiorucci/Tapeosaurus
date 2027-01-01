@@ -135,6 +135,7 @@ class TapeFile:
         # (position, 1 if its polarity is the wrong one for the machine)
         self.phase = phase
         self.waves = list(waves)
+        self.repaired = False         # rebuilt from a damaged signal
 
     @property
     def end_addr(self):
@@ -152,7 +153,7 @@ class TapeFile:
         return ("" if self.ok else "_DAMAGED") + (".seq" if self.kind == "data" else ".prg")
 
     def describe(self):
-        status = "OK" if self.ok else "READ ERRORS"
+        status = ("REPAIRED" if self.repaired else "OK") if self.ok else "READ ERRORS"
         if self.kind == "data":
             return f'"{self.name}" SEQ {len(self.data)} B, {self.loader}, {status}'
         return (f'"{self.name}" ${self.load_addr:04X}-${self.end_addr & 0xFFFF:04X} '

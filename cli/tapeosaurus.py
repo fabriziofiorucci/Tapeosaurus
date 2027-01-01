@@ -42,6 +42,7 @@ except ImportError:
     serial = None      # only needed for capturing, not for --input
 
 import cbmtape
+import repair
 import side
 from side import safe_name, unique_path, write_file
 
@@ -1255,6 +1256,38 @@ def decode_and_align(path, pulses, model, ntsc, halfwave, show=True):
     return files, pulses
 
 
+def load_other_dumps(args, model):
+    """Read the images given with --also. Returns [(pulses, files), ...]."""
+    others = []
+    for path in args.also:
+        try:
+            with open(path, "rb") as f:
+                tape = cbmtape.parse_tap(f.read())
+        except (OSError, ValueError) as e:
+            sys.exit(f"ERROR: {path}: {e}")
+        if not tape.halfwave:
+            print(f"⚠  {path} was captured without --novaload and cannot be used; ignoring")
+            continue
+        others.append((tape.pulses, cbmtape.find_files(tape.pulses, model, True)))
+    return others
+
+
+def repair_tape(pulses, files, others, model, halfwave):
+    """
+    Rebuild damaged C16 turbo programs. Returns (pulses, files, programs
+    repaired); without any, pulses is the list that was passed in.
+    """
+    if model != "c16" or not halfwave:
+        return pulses, files, 0
+    fixed, files, count = repair.repair_files(pulses, files, others)
+    if count:
+        fixed = cbmtape.align_halfwaves(fixed, files)
+        for f in files:
+            if f.repaired:
+                print(f"   {f.describe()}")
+    return fixed, files, count
+
+
 def capture(args, use_change):
     """
     Record until PLAY is released, the tape stays silent, or Ctrl+C.
@@ -1343,6 +1376,9 @@ def parse_args():
     parser.add_argument("--side",        action="store_true",
                         help="Dump a full cassette side: one image of the whole side, plus one "
                              "image and one program file for each program found on it")
+    parser.add_argument("--also",        action="append", default=[], metavar="TAP",
+                        help="Another dump of the same tape, used to fill in what this one read "
+                             "badly; can be given more than once — C16 turbo tapes only")
     parser.add_argument("--split",       choices=["auto", "file"], default="auto",
                         help="With --side, C16/C64 only: 'auto' (default) keeps multi-part programs "
                              "together, 'file' makes every named file a program of its own")
@@ -1366,6 +1402,8 @@ def parse_args():
         parser.error("--input needs --side, --prg or an output file")
     if args.input and args.model in ("spectrum", "msx"):
         parser.error("--input only reads Commodore .tap images")
+    if args.also and args.model not in (None, "c16"):
+        parser.error("--also only works with C16 tapes")
     if args.silence is None:
         args.silence = SIDE_SILENCE_LIMIT_S if args.side else SILENCE_LIMIT_S
 
@@ -1413,6 +1451,7 @@ def main():
         hz    = _commodore_hz(model, tape.ntsc)
         print(f"{args.input}: {model.upper()} TAP, {len(tape.pulses):,} pulses")
         stem = os.path.splitext(os.path.basename(args.input))[0]
+        others = load_other_dumps(args, model)
         if args.side:
             outdir = make_side_dir(args.output or os.path.splitext(args.input)[0] + "_side")
             path = os.path.join(outdir, stem + ".tap")
@@ -1420,17 +1459,22 @@ def main():
             print(f"📼 Splitting side → {outdir}")
             files, pulses = decode_and_align(path, tape.pulses, model, tape.ntsc,
                                              tape.halfwave, show=False)
+            pulses, files, _ = repair_tape(pulses, files, others, model, tape.halfwave)
             side.write_commodore_side(outdir, pulses, model, tape.ntsc, tape.halfwave,
                                       args.split, hz=hz, files=files)
         elif args.output:
             # A clean copy: current header, no trailing junk, right polarity
             write_file(args.output, cbmtape.build_tap(tape.pulses, model, tape.ntsc,
                                                       tape.halfwave))
-            files, _ = decode_and_align(args.output, tape.pulses, model, tape.ntsc,
-                                        tape.halfwave)
+            files, pulses = decode_and_align(args.output, tape.pulses, model, tape.ntsc,
+                                             tape.halfwave)
+            pulses, files, count = repair_tape(pulses, files, others, model, tape.halfwave)
+            if count:
+                write_file(args.output, cbmtape.build_tap(pulses, model, tape.ntsc, True))
             print(f"✅ TAP written: {args.output}")
         else:
             files = list_commodore_files(tape.pulses, model, tape.halfwave)
+            _, files, _ = repair_tape(tape.pulses, files, others, model, tape.halfwave)
         if args.prg and not args.side:
             write_commodore_prgs(files, os.path.dirname(args.output or args.input))
         return
@@ -1464,6 +1508,8 @@ def main():
         scale = hz / FIRMWARE_HZ
         label = "C64" if model == "c64" else "C16/Plus4" + (" Novaload" if args.novaload else "")
         print(f"{label} {'NTSC' if args.ntsc else 'PAL'} — scale: {scale:.6f}")
+
+    others = load_other_dumps(args, model) if model == "c16" else []
 
     # Find out about an unusable output path now, not after a 45 minute capture
     try:
@@ -1532,10 +1578,17 @@ def main():
             print("🔍 Looking for programs (this can take a minute)...")
             files, pulses = decode_and_align(path, pulses, model, args.ntsc, use_change,
                                              show=False)
+            pulses, files, _ = repair_tape(pulses, files, others, model, use_change)
             side.write_commodore_side(outdir, pulses, model, args.ntsc, use_change,
                                       args.split, overflows, hz, files)
         else:
-            files, _ = decode_and_align(path, pulses, model, args.ntsc, use_change)
+            files, pulses = decode_and_align(path, pulses, model, args.ntsc, use_change)
+            pulses, files, count = repair_tape(pulses, files, others, model, use_change)
+            if count:
+                # Keep the recording as it is, next to the one that loads
+                fixed = unique_path(os.path.splitext(path)[0] + "_repaired.tap")
+                write_file(fixed, cbmtape.build_tap(pulses, model, args.ntsc, True))
+                print(f"✅ Repaired TAP written: {fixed}")
             if args.prg:
                 write_commodore_prgs(files, os.path.dirname(args.output))
 
