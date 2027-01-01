@@ -98,6 +98,17 @@ def wobble(pulses, speed=1.0, jitter=0.0, seed=1):
     return [max(1, round(p * speed * (1 + rnd.uniform(-jitter, jitter)))) for p in pulses]
 
 
+def weak_spots(pulses, places):
+    """A worn tape: at each place the next short wave after a long one is lost."""
+    out = list(pulses)
+    for at in sorted(places, reverse=True):
+        while not (out[at] > 130 and out[at + 1] > 130 and out[at + 2] < 130
+                   and out[at + 3] < 130 and out[at + 4] < 130):
+            at += 1
+        out[at + 2:at + 5] = [sum(out[at + 2:at + 5])]
+    return out
+
+
 def payload(size, seed):
     rnd = random.Random(seed)
     # include the countdown bytes, which must not be mistaken for a new block

@@ -275,6 +275,25 @@ python3 cli/tapeosaurus.py -p /dev/ttyUSB0 -model c16 --side "My tape - Side A"
 
 Despite its name, `--novaload` only selects the capture of both edges. This loader needs it: it times its waves from the opposite edge to the KERNAL, which a full-wave TAP cannot represent. It also needs the 500 000 baud firmware.
 
+**Worn tapes.** This format packs its waves tightly, and at weak spots on a tape the short waves next to long ones fade out. A TAP with even one such fault ends in `?LOAD ERROR`. When the checksum of a program is wrong, Tapeosaurus works out the missing waves from the ones around them. If that makes the checksum right, the program is listed as `REPAIRED` and its waves are written anew:
+
+* with `--side`, in the `.tap` of that program; the image of the whole side stays as it was recorded
+* without `--side`, in a second file, `output_repaired.tap`; `output.tap` is the recording
+
+This also works on a TAP dumped earlier, without the tape:
+
+```
+python3 cli/tapeosaurus.py -i output.tap --prg fixed.tap
+```
+
+**Two dumps of one tape.** If the checksum is still wrong, one dump does not hold enough information. A tape rarely reads badly in the same places twice, so clean the head, dump the tape again and give both files. Each one fills in what the other lacks. `--also` can be repeated for a third dump, and works with `--side` too:
+
+```
+python3 cli/tapeosaurus.py -i first.tap --also second.tap --prg fixed.tap
+```
+
+The checksum is a single byte, so about one wrong guess in 256 gets past it. Tapeosaurus tries only a few combinations for that reason. Check a repaired program before you archive it.
+
 The format is described [below](#turbo-tape-on-the-c16--technical-details).
 
 ### What happens at startup
@@ -581,7 +600,8 @@ Device is Wemos D1 ESP, Host is the Linux host where `tapeosaurus.py` is run.
 | Frame error: timeout before tape starts | Normal — motor spin-up gap     | CLI tolerates 30 s of silence before stopping                                                        |
 | Motor doesn't spin / spins wrong speed  | MP1584EN-U3 not calibrated     | Set to 6.10–6.15 V with a multimeter before connecting                                               |
 | Overflow LED lights up                  | Buffer draining too slowly     | Flash the current firmware (500 000 baud); close other apps using the port. The dump has lost pulses: repeat it |
-| A PRG is named `_DAMAGED`               | Lost pulses or a worn tape     | See above for overflows; otherwise clean the heads and dump again                                    |
+| A PRG is named `_DAMAGED`               | Lost pulses or a worn tape     | See above for overflows; otherwise clean the heads and dump again. For Turbo Tape on the C16, [combine both dumps](#turbo-tape-on-the-c16) |
+| `?LOAD ERROR` with a C16 Turbo Tape TAP | Weak spots on the tape         | Use the repaired TAP, or [combine two dumps](#turbo-tape-on-the-c16)                                 |
 | Garbled timing                          | CPU not at 80 MHz              | Check board settings in Arduino IDE                                                                  |
 | Datasette not powering on               | MP1584EN-U2 not calibrated     | Verify 5 V output before connecting Datasette                                                        |
 | Spectrum: no blocks decoded             | Custom/turbo loader            | TZX Direct Recording block is still written — use tzxtools or PlayTZX to play it back               |
